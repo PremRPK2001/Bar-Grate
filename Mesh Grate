@@ -1,0 +1,2178 @@
+;; ------------------------------------------------------------
+;; Force ACI color on an entity (removes truecolor if present)
+;; ------------------------------------------------------------
+(defun _force-aci (e aci / ed)
+  (setq ed (entget e))
+  ;; Remove any existing 62 code OR add new one
+  (if (assoc 62 ed)
+    (setq ed (subst (cons 62 aci) (assoc 62 ed) ed))
+    (setq ed (append ed (list (cons 62 aci))))
+  )
+  (entmod ed)
+  (entupd e)
+)
+
+(defun c:Gitterrost (/ mesh_key mesh_name mesh_height mesh_thickness overall_width
+                inner_height gap_fixed min_gap max_gap
+                lengths_list first_len mult_ans num_extra extra_len matOpt surfOpt
+                current_x_offset current_rect_length start_ent_loop logo_inserted
+                x_left x_right y_base avail n g_end ok x_curr
+                bar_coords full_name_map all_bars
+                prev_right gap_start gap_end
+                ss_pass curr_e ssR i e ed maxY ssAll obj mn mx
+                cx barCenter barLeft barRight j L R x1 x2 ssBar total p1 p2 ssExp
+                highestY topLine local_x_curr local_thickness)
+
+  (vl-load-com)
+
+  (setq inner_height 10.0)
+
+  ;; Save/override system variables
+  (setq origOSMODE (getvar "OSMODE"))
+  (setq origSNAPMODE (getvar "SNAPMODE"))
+  (setq origORTHOMODE (getvar "ORTHOMODE"))
+  (setvar "OSMODE" 0) (setvar "SNAPMODE" 0) (setvar "ORTHOMODE" 0)
+
+  ;; UCS World
+  (command "._UCS" "W") 
+  (vl-catch-all-apply 'setvar (list "DIMCLRT" 3))
+  (vl-catch-all-apply 'setvar (list "DIMSCALE" 5.0))
+  (vl-catch-all-apply 'setvar (list "DIMGAP" 1.4))
+  (vl-catch-all-apply 'setvar (list "DIMDEC" 1))
+  (vl-catch-all-apply 'setvar (list "DIMEXE" 2.0))
+  (vl-catch-all-apply 'setvar (list "DIMTOFL" 0))
+  (textscr)
+  
+  (defun _blk-center (ent / obj mn mx)
+    (setq obj (vlax-ename->vla-object ent))
+    (vla-getboundingbox obj 'mn 'mx)
+    (setq mn (vlax-safearray->list mn))
+    (setq mx (vlax-safearray->list mx))
+    (list (/ (+ (car mn) (car mx)) 2.0)
+          (/ (+ (cadr mn) (cadr mx)) 2.0)
+          0.0)
+  )
+
+  (setq full_name_map
+        '((1 . ("Prib M6 TS 2 V2A/V4A" 5.0 11.0))
+          (2 . ("Prib M8 TS 2 V2A/V4A" 5.0 11.0))
+          (3 . ("Prib M6 TS 3 V2A/V4A" 5.0 11.0))
+          (4 . ("Prib M8 TS 3 V2A/V4A" 5.0 11.0))
+          (5 . ("Prib Koop. M6 TS 2 ZN/V2A" 4.55 10.0))
+          (6 . ("Prib Koop. M8 TS 2 ZN/V2A" 4.55 10.0))
+          (7 . ("Prib M8 ZN TS 3" 4.55 10.0))))
+
+  (princ "\nSelect Mesh Type by number / Waehlen Sie den Gittertyp anhand der Nummer aus: ")
+  (foreach item full_name_map
+    (princ (strcat "\n" (itoa (car item)) ". " (nth 0 (cdr item))))
+  )
+  
+  (setq mesh_key nil)
+  (while (not (assoc mesh_key full_name_map))
+    (initget 1)
+    (setq mesh_key (getint "\nSelect Mesh Type by number / Waehlen Sie den Gittertyp anhand der Nummer aus (1-7): "))
+    (if (not (assoc mesh_key full_name_map))
+      (princ "\nInvalid selection. Please choose between 1 and 7.")
+    )
+  )
+
+  (setq mesh_id mesh_key)
+  (setq mesh_name (nth 0 (cdr (assoc mesh_key full_name_map))))
+  (setq min_gap   (nth 1 (cdr (assoc mesh_key full_name_map))))
+  (setq max_gap   (nth 2 (cdr (assoc mesh_key full_name_map))))
+
+  ;; Set gap_fixed based on mesh_key
+  (cond
+    ((member mesh_key '(1 2 3 4)) (setq gap_fixed 10.5))
+    ((member mesh_key '(5 6 8 9)) (setq gap_fixed 9.1))
+    ((= mesh_key 7)                (setq gap_fixed 8.1))
+    (T                             (setq gap_fixed 9.1)) ; fallback
+  )
+
+  (initget 1)
+  (setq mesh_height (getreal "\nEnter Mesh Height / Tragstabhoehe: "))
+
+  ;; ----------------------------------------------
+  ;; Auto mesh thickness based on mesh type
+  ;; ----------------------------------------------
+  (cond
+    ((member mesh_key '(1 2 5 6))
+     (setq mesh_thickness 2.0))
+    ((member mesh_key '(3 4 7))
+     (setq mesh_thickness 3.0))
+    (T
+     (setq mesh_thickness 2.0)) ;; fallback safety
+  )
+
+  (prompt (strcat "\nMesh thickness auto-set to: " (rtos mesh_thickness 2 1)))
+
+  (initget 1)
+  (setq overall_width (getreal "\nEnter Overall Mesh Width / Gesamtbreite: "))
+  
+  ;; ========================================================
+  ;; GATHER LENGTHS AND MATERIALS UPFRONT
+  ;; ========================================================
+  (setq lengths_list (list))
+  (initget 1)
+  (setq first_len (getreal "\nEnter grating length / Gesamtlaenge eingeben: "))
+  (setq lengths_list (append lengths_list (list first_len)))
+
+  (initget "Yes No")
+  (setq mult_ans (getkword "\nDo you want different grating lengths with same width? [Yes/No] <No>: "))
+  (if (null mult_ans) (setq mult_ans "No"))
+  (if (= mult_ans "Yes")
+    (progn
+      (initget 1)
+      (setq num_extra (getint "\nHow many additional gratings do you need? "))
+      (if (and num_extra (> num_extra 0))
+        (repeat num_extra
+          (initget 1)
+          (setq extra_len (getreal "\nEnter additional grating length: "))
+          (setq lengths_list (append lengths_list (list extra_len)))
+        )
+      )
+    )
+  )
+
+  (initget "Stainless Galvanized")
+  (setq matOpt (getkword "\nSelect the material / Waehlen Sie das Material aus [Stainless/Galvanized] <Stainless>: "))
+  (if (null matOpt) (setq matOpt "Stainless"))
+
+  (initget "Glatt Einfachgleitschutz Zweifachgleitschutz")
+  (setq surfOpt (getkword "\nSelect the surface / Waehlen Sie die Oberflaeche aus [Glatt/Einfachgleitschutz/Zweifachgleitschutz] <Glatt>: "))
+  (if (null surfOpt) (setq surfOpt "Glatt"))
+
+  ;; Determine spacing s based on mesh type selection
+  (cond
+    ((member mesh_id '(1 2))
+      (setq s (+ 31 mesh_thickness)))
+    ((member mesh_id '(3 4))
+      (setq s (+ 30 mesh_thickness)))
+    ((member mesh_id '(5 6 8 9))
+      (setq s (+ 31.3 mesh_thickness)))
+    ((= mesh_id 7)
+      (setq s (+ 30.3 mesh_thickness)))
+    (T
+      (setq s 33.3)) ; fallback
+  )
+
+  (setq x_left 0.0
+        y_base 0.0
+        x_right (- overall_width mesh_thickness))
+
+  ;; Side bars
+  (command "._PLINE"
+           (list x_left y_base)
+           (list (+ x_left mesh_thickness) y_base)
+           (list (+ x_left mesh_thickness) (+ y_base mesh_height))
+           (list x_left (+ y_base mesh_height))
+           "C")
+  (setq sb1 (entlast))   ;; store first sidebar
+
+  (command "._PLINE"
+           (list x_right y_base)
+           (list (+ x_right mesh_thickness) y_base)
+           (list (+ x_right mesh_thickness) (+ y_base mesh_height))
+           (list x_right (+ y_base mesh_height))
+           "C")
+  (setq sb2 (entlast))   ;; store second sidebar
+
+  ;; -----------------------------
+  ;; Hatch side bars
+  ;; -----------------------------
+  (if (and sb1 sb2)
+    (progn
+      (command "._HATCH" "P" "ANSI31" "1" "0" "S" sb1 sb2 "" "")
+      (prompt "\n✔ Side bars hatched.")
+    )
+    (prompt "\n⚠ ERROR: Side bar polylines not captured.")
+  )
+
+  ;; Inner span and layout
+  (setq avail (- overall_width (* 2.0 mesh_thickness)))
+  (defun _g_end (n) (/ (- avail (* n mesh_thickness) (* (max 0 (1- n)) gap_fixed)) 2.0))
+
+  (setq n (fix (/ (+ avail gap_fixed) (+ mesh_thickness gap_fixed))))
+  (if (< n 0) (setq n 0))
+
+  (setq ok nil)
+  (while (and (not ok) (>= n 0))
+    (setq g_end (_g_end n))
+    (if (and (>= g_end min_gap) (<= g_end max_gap))
+      (setq ok T)
+      (setq n (1- n))
+    )
+  )
+  (if (not ok)
+    (progn (setq n 0) (setq g_end (max min_gap (min max_gap (_g_end 0))))))
+
+  ;; Inner bars + Hatching
+  (setq x_curr (+ x_left mesh_thickness g_end))
+  (setq bar_coords '())
+
+  (setq totalBars n)
+  (setq isEvenBars (= (rem totalBars 2) 0))
+
+  ;; middle indices
+  (if isEvenBars
+    (progn
+      (setq midRight (/ totalBars 2))
+      (setq midLeft  (1- midRight))
+    )
+    (progn
+      (setq midRight (fix (/ totalBars 2)))  ;; 11 -> 5
+      (setq midLeft  (1- midRight))          ;; 4
+    )
+  )
+
+  (setq barIndex 0)
+
+  (repeat n
+    (setq local_x_curr x_curr)
+    (setq local_thickness mesh_thickness)
+
+    ;; CUSTOM MODIFICATION FOR MESH 4: Move and resize middle 2 bars
+    (if (= mesh_key 4)
+      (cond
+        ((= barIndex midLeft)
+          (setq local_x_curr (- x_curr 0.5))
+          (setq local_thickness (- mesh_thickness 0.5))
+        )
+        ((= barIndex midRight)
+          (setq local_x_curr (+ x_curr 0.5))
+          (setq local_thickness (- mesh_thickness 0.5))
+        )
+      )
+    )
+
+    ;; Draw bar rectangle
+    (command "._PLINE"
+             (list local_x_curr (+ y_base mesh_height))
+             (list (+ local_x_curr local_thickness) (+ y_base mesh_height))
+             (list (+ local_x_curr local_thickness) (- (+ y_base mesh_height) inner_height))
+             (list local_x_curr (- (+ y_base mesh_height) inner_height))
+             "C")
+    (setq barRect (entlast))
+
+    ;; Hatch it
+    (setq barHatch nil)
+    (if (and barRect)
+      (progn
+        ;; CUSTOM MODIFICATION: Reduce hatching length by 1mm for middle 2 rectangles in mesh 4 and 7
+        (if (and (member mesh_key '(4 7)) (or (= barIndex midLeft) (= barIndex midRight)))
+          (progn
+            (command "._PLINE"
+                     (list local_x_curr (+ y_base mesh_height))
+                     (list (+ local_x_curr (- mesh_thickness 1.0)) (+ y_base mesh_height))
+                     (list (+ local_x_curr (- mesh_thickness 1.0)) (- (+ y_base mesh_height) inner_height))
+                     (list local_x_curr (- (+ y_base mesh_height) inner_height))
+                     "C")
+            (setq tempRect (entlast))
+            (command "._HATCH" "P" "ANSI31" "1" "0" "S" tempRect "" "")
+            (setq barHatch (entlast))
+            (entdel tempRect)
+          )
+          (progn
+            (command "._HATCH" "P" "ANSI31" "1" "0" "S" barRect "" "")
+            (setq barHatch (entlast))
+          )
+        )
+      )
+    )
+
+    ;; Move middle 2 hatches
+    (if (and (member mesh_key '(2 4 5 6 7)) barHatch)
+      (progn
+        (if (= barIndex midLeft)
+          (command "._MOVE" barHatch "" '(0 0) (list -2.45 0.0))
+        )
+        (if (= barIndex midRight)
+          (if (member mesh_key '(4 7))
+            ;; CUSTOM MODIFICATION: For mesh 4 and 7, move midRight hatch an extra 1mm right
+            (command "._MOVE" barHatch "" '(0 0) (list 3.45 0.0))
+            (command "._MOVE" barHatch "" '(0 0) (list 2.45 0.0))
+          )
+        )
+      )
+    )
+
+    ;; store coords
+    (setq bar_coords (cons (list local_x_curr (+ local_x_curr local_thickness)) bar_coords))
+
+    ;; next bar
+    (setq x_curr (+ x_curr mesh_thickness gap_fixed))
+    (setq barIndex (1+ barIndex))
+  )
+
+  (setq bar_coords (reverse bar_coords))
+  
+  ;; COLOR MIDDLE BAR FOR mesh 4
+  (if (= mesh_key 4)
+    (progn
+      (setq totalBars (length bar_coords))
+      (if (= (rem totalBars 2) 1)
+        (setq midIndex (fix (/ totalBars 2)))        ;; odd -> center
+        (setq midIndex (1- (/ totalBars 2)))         ;; even -> left-middle
+      )
+      (setq midBar (nth midIndex bar_coords))
+      (setq x1 (car midBar))
+      (setq x2 (cadr midBar))
+
+      (setq ssMid
+        (ssget "_W"
+               (list x1 (- y_base 500))
+               (list x2 (+ y_base mesh_height 500))
+        )
+      )
+      (if ssMid
+        (if (= mesh_key 7)
+          (command "._CHPROP" ssMid "" "COLOR" "2" "")
+        )
+      )
+    )
+  )
+
+  ;; All bars including side bars
+  (setq all_bars (cons (list x_left (+ x_left mesh_thickness)) bar_coords))
+  (setq all_bars (append all_bars (list (list x_right (+ x_right mesh_thickness)))))
+
+  ;; Top lines over gaps
+  (setq prev_right (cadr (car all_bars)))
+  (foreach bc (cdr all_bars)
+    (setq gap_start prev_right)
+    (setq gap_end   (car bc))
+    (if (> (- gap_end gap_start) 1e-8)
+      (command "._LINE"
+               (list gap_start (+ y_base mesh_height))
+               (list gap_end   (+ y_base mesh_height))
+               "")
+    )
+    (setq prev_right (cadr bc))
+  )
+
+  ;; Bottom inner-face line
+  (command "._LINE"
+           (list mesh_thickness y_base)
+           (list (- overall_width mesh_thickness) y_base)
+           "")
+
+  ;; ----------------------------------------------------------
+  ;; Extra 3-line piece + mirror + top connectors
+  ;; ----------------------------------------------------------
+  (defun _place_extra_lines_mirror_connect (/ cx hit idx bar gap_left gap_right rx
+                                              topY botY axisX v1x v2x e1 e2 e3 bot_start bot_end v2_offset)
+    (setq cx (/ overall_width 2.0))
+    (setq hit nil idx 0)
+
+    (while (and (< idx (length all_bars)) (not hit))
+      (setq bar (nth idx all_bars))
+      (if (and (<= (car bar) cx) (>= (cadr bar) cx))
+        (setq hit T)
+        (setq idx (1+ idx))
+      )
+    )
+    (if hit
+      (progn
+        (setq gap_left  (if (> idx 0) (cadr (nth (1- idx) all_bars)) mesh_thickness))
+        (setq gap_right (car (nth idx all_bars)))
+      )
+      (progn
+        (setq idx 0 gap_left nil gap_right nil)
+        (while (< (1+ idx) (length all_bars))
+          (setq gap_left  (cadr (nth idx all_bars)))
+          (setq gap_right (car  (nth (1+ idx) all_bars)))
+          (if (and (>= cx gap_left) (<= cx gap_right))
+            (setq idx (length all_bars))
+            (setq idx (1+ idx))
+          )
+        )
+      )
+    )
+
+    ;; --------------------------------------------------------
+    ;; CUSTOM MODIFICATION: 0.45 offset remains untouched. 
+    ;; ONLY v2_offset (thickness) is reduced by 1.0 for Mesh 4 and 7.
+    ;; --------------------------------------------------------
+    (setq rx (+ gap_right 0.45 mesh_thickness))
+    
+    (if (member mesh_key '(4 7))
+      (setq v2_offset (- mesh_thickness 1.0))
+      (setq v2_offset mesh_thickness)
+    )
+
+    (if (< rx gap_left) (setq rx gap_left))
+
+    (setq topY (+ y_base mesh_height))
+    (setq botY (- topY inner_height))
+    (setq v1x rx)
+    (setq v2x (+ rx v2_offset))
+
+    (setq bot_start (max gap_left (- v1x 0.45)))
+    (setq bot_end   v2x)
+
+    (command "._LINE" (list v1x topY) (list v1x botY) "") (setq e1 (entlast))
+    (command "._LINE" (list bot_start botY) (list bot_end botY) "") (setq e2 (entlast))
+    (command "._LINE" (list v2x topY) (list v2x botY) "") (setq e3 (entlast))
+
+    (setq axisX (/ (+ gap_left gap_right) 2.0))
+    (command "._MIRROR" e1 e2 e3 "" (list axisX botY) (list axisX topY) "N")
+
+    (setq v1x (+ axisX (- axisX v2x)))
+    (setq v2x (+ axisX (- axisX v1x)))
+    (command "._LINE" (list v1x topY) (list left_bar_right topY) "")
+    (command "._LINE" (list v2x topY) (list right_bar_left topY) "")
+  )
+
+  (if (member mesh_key '(2 4 5 6 7 8 9))
+    (_place_extra_lines_mirror_connect)
+  )
+
+  ;; --------------------------------------------------------
+  ;; Insert fourth block "Verdect.dwg" 100mm left of origin
+  ;; --------------------------------------------------------
+  (setq verdectBlockPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\verdect.dwg")
+  (setq verdectBlockName "VerdectBlock")
+
+  (setq insertPt (list -100.0 0.0 0.0))
+  (if (findfile verdectBlockPath)
+    (progn
+      (command "-INSERT" (strcat verdectBlockName "=" verdectBlockPath) insertPt 1.0 1.0 0.0)
+      (setq verdectBlockEnt (entlast))
+      (prompt "\nVerdect block inserted 100 mm left of origin successfully.")
+    )
+    (prompt "\nERROR: Could not find Verdect DWG file at given path.")
+  )
+  
+  (vl-catch-all-apply 'setvar (list "DIMTXSTY" "BEMSTIL"))
+
+  (defun _place_center_or_left_rect (/ cx topY rect_top rect_bot w h idx gap_left gap_right hit
+                                       has_center_gap right_bar_x rect_cx rx rect_midY offsLR left_x right_x cline)
+    (setq w 18.0)
+    (if (= mesh_key 4) (setq w 21.4))
+    (if (= mesh_key 7) (setq w 19.0))
+    (setq h 2.0)
+    (setq cx (/ overall_width 2.0))
+    (setq topY (+ y_base mesh_height))
+    (setq rect_top (- topY 13.0))
+    (setq rect_bot (- rect_top h))
+
+    (setq idx 0 hit nil has_center_gap nil)
+    (while (< (1+ idx) (length all_bars))
+      (setq gap_left  (cadr (nth idx all_bars)))
+      (setq gap_right (car  (nth (1+ idx) all_bars)))
+      (if (and (>= cx gap_left) (<= cx gap_right))
+        (progn
+          (setq has_center_gap T)
+          (setq hit T)
+          (setq idx (length all_bars))
+        )
+        (setq idx (1+ idx))
+      )
+    )
+
+    (if has_center_gap
+      (progn
+        (setq rect_cx cx)
+        (setq rx (- rect_cx (/ w 2.0)))
+      )
+      (progn
+        (setq idx 0 gap_left nil gap_right nil)
+        (while (< (1+ idx) (length all_bars))
+          (if (< (car (nth (1+ idx) all_bars)) cx)
+            (progn
+              (setq gap_left  (cadr (nth idx all_bars)))
+              (setq gap_right (car  (nth (1+ idx) all_bars)))
+              (setq idx (1+ idx))
+            )
+            (setq idx (length all_bars))
+          )
+        )
+        (if (or (null gap_left) (null gap_right))
+          (progn
+            (setq gap_left  (cadr (nth 0 all_bars)))
+            (setq gap_right (car  (nth 1 all_bars)))
+          )
+        )
+        (setq right_bar_x gap_right)
+        (setq rect_cx right_bar_x)
+        (setq rx (- rect_cx (/ w 2.0)+4.55))
+      )
+    )
+
+    (command "._PLINE"
+             (list rx rect_top)
+             (list (+ rx w) rect_top)
+             (list (+ rx w) rect_bot)
+             (list rx rect_bot)
+             "C")
+    (setq rectEnt (entlast))
+    (setq MGRT_rectTopRight (list (+ rx w) rect_top))
+
+    ;; Custom Modification: If mesh 7 and bars are odd, move rect right by 1.2mm
+    (if (and (= mesh_key 7) (= (rem (length bar_coords) 2) 1))
+      (command "._MOVE" rectEnt "" '(0 0) '(1.2 0.0 0.0))
+    )
+
+    ;; mesh_key 4 and 7 follow mesh_key 5 — no special MOVE for rect
+
+    (setq rect_midY (/ (+ rect_top rect_bot) 2.0))
+    (setq isOdd (= (rem (length bar_coords) 2) 1))
+
+    (command "._LINE"
+             "_non" (list rect_cx rect_bot)
+             "_non" (list rect_cx (+ rect_bot (if isOdd 4.0 (+ mesh_height 4.0))))
+             "")
+    (setq cline (entlast))
+    (_force-aci cline 1)
+
+    (if isOdd
+      (command "._MOVE" cline "" '(0 0) (list 0.0 -1.0))
+      (command "._MOVE" cline "" '(0 0) (list 0.0 (- 13.0 mesh_height)))
+    )
+    (if (not has_center_gap)
+      (command "._MOVE" cline "" '(0 0) (list -4.55 0.0))
+    )
+
+    ;; mesh_key 4 and 7 follow mesh_key 5 — no special MOVE for cline
+
+    (setq ed (entget cline))
+    (setq p1 (cdr (assoc 10 ed)))
+    (setq p2 (cdr (assoc 11 ed)))
+    (setq MGRT_redTop (if (> (cadr p1) (cadr p2)) p1 p2))
+
+    ;; mesh_key 1 2 3 odd: move -0.7
+    (if (and (member mesh_key '(1 2 3))
+             (= (rem (length bar_coords) 2) 1))
+      (progn
+        (if rectEnt (command "._MOVE" rectEnt "" '(0 0) (list -0.7 0.0)))
+        (if cline (command "._MOVE" cline "" '(0 0) (list -0.7 0.0)))
+        (if (and cline (setq ed (entget cline)))
+          (progn
+            (setq p1 (cdr (assoc 10 ed)))
+            (setq p2 (cdr (assoc 11 ed)))
+            (setq MGRT_redTop (if (> (cadr p1) (cadr p2)) p1 p2))
+          )
+        )
+      )
+    )
+
+    ;; mesh_key 4 and 7 odd: move rect + cline left by 0.7
+    (if (and (member mesh_key '(4 7)) isOdd)
+      (progn
+        (if rectEnt (command "._MOVE" rectEnt "" '(0 0) (list -0.7 0.0)))
+        (if cline   (command "._MOVE" cline   "" '(0 0) (list -0.7 0.0)))
+        (if (and cline (setq ed (entget cline)))
+          (progn
+            (setq p1 (cdr (assoc 10 ed)))
+            (setq p2 (cdr (assoc 11 ed)))
+            (setq MGRT_redTop (if (> (cadr p1) (cadr p2)) p1 p2))
+          )
+        )
+      )
+    )
+
+    ;; mesh_key 7 odd: shift rect + cline right by 1.2mm
+    (if (and (= mesh_key 7) isOdd)
+      (progn
+        (if rectEnt (command "._MOVE" rectEnt "" '(0 0) (list 1.2 0.0)))
+        (if cline   (command "._MOVE" cline   "" '(0 0) (list 1.2 0.0)))
+        (if (and cline (setq ed (entget cline)))
+          (progn
+            (setq p1 (cdr (assoc 10 ed)))
+            (setq p2 (cdr (assoc 11 ed)))
+            (setq MGRT_redTop (if (> (cadr p1) (cadr p2)) p1 p2))
+          )
+        )
+      )
+    )
+
+    (setq offsLR (if (member mesh_key '(1 3 5)) 3.75 5.0))
+    (setq base_x (if has_center_gap rect_cx (- rect_cx 5.25)))
+
+    ;; mesh_key 4 5 6 7 follow same logic for base_x odd adjustment
+    (if (and (member mesh_key '(4 5 6 7)) (= (rem (length bar_coords) 2) 1))
+      (setq base_x (+ base_x 0.7))
+    )
+
+    (setq left_x  (- base_x offsLR))
+    (setq right_x (+ base_x offsLR))
+    (if (not rect_midY) (setq rect_midY (/ (+ rect_top rect_bot) 2.0)))
+
+    (if (member mesh_key '(1 2 3 4 5 6 7))
+      (progn
+        (if (and rx rect_top rect_midY left_x right_x w)
+          (progn
+            (setq rectRightX (+ rx w))
+            (setq isOdd  (= (rem (length bar_coords) 2) 1))
+            (setq isEven (= (rem (length bar_coords) 2) 0))
+            
+            ;; LEFT SIDE
+            (setq leftStartX rx)
+            (setq leftEndX   left_x)
+
+            (if (and (member mesh_key '(1 2 3)) isOdd)
+              (setq leftStartX (- rx 0.7))
+            )
+
+            (setq ptA (list leftStartX rect_top))
+            (setq ptB (list leftEndX (- rect_midY 1.0)))
+            (command "._RECTANG" "_non" ptA "_non" ptB)
+            (setq tmpRectL (entlast))
+            (if tmpRectL
+              (progn
+                (command "._HATCH" "P" "ANSI31" "1" "90" "S" tmpRectL "" "")
+                (setq hatchL (entlast))
+                (entdel tmpRectL)
+                ;; FOOLPROOF SHIFT: Move left hatch left by 0.7mm for 4
+                (if (and (= mesh_key 4) isOdd)
+                  (command "._MOVE" hatchL "" '(0 0 0) '(-0.7 0.0 0.0))
+                )
+                ;; FOOLPROOF SHIFT: Move left hatch right by 0.5mm for 7
+                (if (and (= mesh_key 7) isOdd)
+                  (command "._MOVE" hatchL "" '(0 0 0) '(0.5 0.0 0.0))
+                )
+              )
+            )
+
+            ;; RIGHT SIDE
+            (setq rightStartX right_x)
+            (setq rightEndX (- rectRightX 1.4))
+
+            (if (= mesh_key 5)
+              (progn
+                (setq rightStartX right_x)
+                (setq rightEndX (+ rightStartX 5.25))
+              )
+            )
+            ;; mesh_key 4 and 7 right side — same as mesh_key 5
+            (if (member mesh_key '(4 7))
+              (progn
+                (setq rightStartX right_x)
+                (setq rightEndX (+ rightStartX 5.25))
+              )
+            )
+            (if (= mesh_key 6)
+              (progn
+                (setq rightStartX right_x)
+                (setq rightEndX (+ rightStartX 4.0))
+              )
+            )
+            (if (and (member mesh_key '(1 2 3)) isOdd)
+              (setq rightEndX (+ rightEndX 0.7))
+            )
+            (if (and (= mesh_key 2) isEven)
+              (progn
+                (setq rightStartX right_x)
+                (setq rightEndX (+ rightStartX 4.0))
+              )
+            )
+            (if (and (= mesh_key 1) isEven)
+              (progn
+                (setq rightStartX right_x)
+                (setq rightEndX (+ rightStartX 5.25))
+              )
+            )
+            (if (and (= mesh_key 3) isEven)
+              (progn
+                (setq rightStartX right_x)
+                (setq rightEndX (+ rightStartX 5.25))
+              )
+            )
+
+            ;; Add length for mesh 4 right side (Both Even and Odd)
+            (if (= mesh_key 4)
+              (setq rightEndX (+ rightEndX 0.45))
+            )
+
+            ;; Reduce length for mesh 7 right side (Both Even and Odd)
+            (if (= mesh_key 7)
+              (setq rightEndX (- rightEndX 0.75))
+            )
+
+            (setq ptC (list rightStartX (- rect_midY 1.0)))
+            (setq ptD (list rightEndX rect_top))
+            (command "._RECTANG" "_non" ptC "_non" ptD)
+            (setq tmpRectR (entlast))
+            (if tmpRectR
+              (progn
+                (command "._HATCH" "P" "ANSI31" "1" "90" "S" tmpRectR "" "")
+                (setq hatchR (entlast))
+                (entdel tmpRectR)
+                ;; FOOLPROOF SHIFT: Move right hatch right by 0.7mm for 4 (Odd)
+                (if (and (= mesh_key 4) isOdd)
+                  (command "._MOVE" hatchR "" '(0 0 0) '(0.7 0.0 0.0))
+                )
+                ;; FOOLPROOF SHIFT: Move right hatch right by 0.5mm for 7 (Odd)
+                (if (and (= mesh_key 7) isOdd)
+                  (command "._MOVE" hatchR "" '(0 0 0) '(0.5 0.0 0.0))
+                )
+              )
+            )
+            (prompt "\n✔ Hatch created successfully (mesh rules applied).")
+          )
+        )
+      )
+    )
+    (princ)
+
+    (command "._LINE"
+             (list left_x  (- rect_midY 1.0))
+             (list left_x  (+ rect_midY 1.0))
+             "")
+    (setq leftShortLine (entlast))
+
+    (command "._LINE"
+             (list right_x (- rect_midY 1.0))
+             (list right_x (+ rect_midY 1.0))
+             "")
+    (setq rightShortLine (entlast))
+
+    ;; mesh_key 7 odd: shift short lines right by 0.5mm
+    (if (and (= mesh_key 7) isOdd)
+      (progn
+        (if leftShortLine  (command "._MOVE" leftShortLine  "" '(0 0) (list 0.5 0.0)))
+        (if rightShortLine (command "._MOVE" rightShortLine "" '(0 0) (list 0.5 0.0)))
+      )
+    )
+    ;; mesh_key 4 odd: shift short lines left by 0.7mm
+    (if (and (= mesh_key 4) isOdd)
+      (progn
+        (if leftShortLine  (command "._MOVE" leftShortLine  "" '(0 0) (list -0.7 0.0)))
+        (if rightShortLine (command "._MOVE" rightShortLine "" '(0 0) (list -0.7 0.0)))
+      )
+    )
+
+    ;; No short line moves for 4 or 7 — same as mesh_key 5
+  )
+
+  (_place_center_or_left_rect)
+
+  ;; ----------------------------------------------------------
+  ;; MAIN DIMENSIONS AROUND THE MESH (SECTION VIEW)
+  ;; ----------------------------------------------------------
+  (vl-catch-all-apply 'setvar (list "DIMLFAC" 0.5))
+
+  (setq leftTop  (list x_left (+ y_base mesh_height)))
+  (setq rightTop (list (+ x_right mesh_thickness) (+ y_base mesh_height)))
+  (setq leftBot  (list x_left y_base))
+
+  (setq dimLoc1 (list (car leftTop) (+ (cadr leftTop) 33.0)))
+  (command "._DIMLINEAR" leftTop rightTop dimLoc1 "")
+
+  (if (and (boundp 'MGRT_redTop) MGRT_redTop)
+    (progn
+      (setq dimLoc2 (list (car leftTop) (+ (cadr leftTop) 14.5)))
+      (command "._DIMLINEAR" leftTop MGRT_redTop dimLoc2 "")
+
+      (setq dimLoc3 (list (car rightTop) (+ (cadr rightTop) 14.5)))
+      (command "._DIMLINEAR" MGRT_redTop rightTop dimLoc3 "")
+    )
+  )
+
+  (setq dimLoc4 (list (- x_left 12.5) (/ (+ (cadr leftTop) (cadr leftBot)) 2.0)))
+  (command "._DIMLINEAR" leftBot leftTop dimLoc4 "")
+
+  (if (and (boundp 'rectEnt) rectEnt)
+    (progn
+      (vla-getboundingbox (vlax-ename->vla-object rectEnt) 'bbMin 'bbMax)
+      (setq bbMax (vlax-safearray->list bbMax))
+      (setq rectTopRight (list (car bbMax) (cadr bbMax)))
+
+      (setq dimLoc5
+            (list (+ (max (car rightTop) (car rectTopRight)) 19.0)
+                  (/ (+ (cadr rightTop) (cadr rectTopRight)) 2.0)))
+
+      (command "._DIMLINEAR" rectTopRight rightTop dimLoc5 "")
+    )
+  )
+
+  (vl-catch-all-apply 'setvar (list "DIMLFAC" 1.0))
+
+  ;; Move all HATCH objects to layer "SCHRAFF"
+  (if (not (tblsearch "LAYER" "SCHRAFF"))
+    (command "._-LAYER" "M" "SCHRAFF" "")
+  )
+
+  (setq ssH (ssget "_X" '((0 . "HATCH"))))
+  (if ssH
+    (progn
+      (command "._CHPROP" ssH "" "LA" "SCHRAFF" "")
+      (prompt "\n✔ All hatches moved to SCHRAFF layer.")
+    )
+  )
+  (princ)
+
+  ;; ------------------------------------------------------------
+  ;; SECTION A-A NOTE
+  ;; ------------------------------------------------------------
+  (setq sectionNotePath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Section A-A note.dwg")
+  (if (findfile sectionNotePath)
+    (progn
+      (setq insPt '(0.0 0.0 0.0))
+      (command "._INSERT" sectionNotePath insPt 1.0 1.0 0.0)
+      (setq noteEnt (entlast))
+
+      (setq moveUp (+ (* 2.0 mesh_height) 66.0 45.0))
+      (setq moveRight (/ (abs (- 236.0 (* 2.0 overall_width))) 2.0))
+      (command "._MOVE" noteEnt "" insPt (list moveRight moveUp 0.0))
+      (command "._EXPLODE" noteEnt)
+    )
+  )
+
+  ;; ========================================================
+  ;; SECTION VIEW POST-PROCESSING (Execute ONCE before looping top view)
+  ;; ========================================================
+  (if (member mesh_key '(2 5 6 8 9))
+    (progn
+      (setq cx (/ overall_width 2.0))
+      (setq barCenter nil barLeft nil barRight nil)
+      (setq i 0)
+      (while (< i (length all_bars))
+        (setq b (nth i all_bars))
+        (if (and (>= cx (car b)) (<= cx (cadr b)))
+          (progn
+            (setq barCenter b)
+            (if (> i 0) (setq barLeft (nth (1- i) all_bars)))
+            (if (< i (1- (length all_bars))) (setq barRight (nth (1+ i) all_bars)))
+            (setq i (length all_bars))
+          )
+          (setq i (1+ i))
+        )
+      )
+      (if (not barCenter)
+        (progn
+          (setq j 0)
+          (while (< (1+ j) (length all_bars))
+            (setq L (cadr (nth j all_bars)))
+            (setq R (car  (nth (1+ j) all_bars)))
+            (if (and (>= cx L) (<= cx R))
+              (progn
+                (setq barLeft (nth j all_bars))
+                (setq barRight (nth (1+ j) all_bars))
+                (setq j (length all_bars))
+              )
+              (setq j (1+ j))
+            )
+          )
+        )
+      )
+      (defun explodeBar (bc)
+        (if bc
+          (progn
+            (setq x1 (car bc))
+            (setq x2 (cadr bc))
+            (setq ssBar
+              (ssget "_W"
+                     (list x1 (- y_base 500))
+                     (list x2 (+ y_base mesh_height 500))
+              )
+            )
+            (if ssBar (command "._EXPLODE" ssBar ""))
+          )
+        )
+      )
+      (if barCenter
+        (progn (explodeBar barCenter) (explodeBar barLeft) (explodeBar barRight))
+        (progn (explodeBar barLeft) (explodeBar barRight))
+      )
+    )
+  )
+
+  (defun ColorBarLines (bc side)
+    (if bc
+      (progn
+        (setq x1 (car bc))
+        (setq x2 (cadr bc))
+        (setq ssExp
+          (ssget "_C"
+                 (list x1 (- y_base 200))
+                 (list x2 (+ y_base mesh_height 200))
+          )
+        )
+        (if ssExp
+          (progn
+            (setq n 0 total (sslength ssExp))
+            (while (< n total)
+              (setq e (ssname ssExp n))
+              (setq d (entget e))
+              (if (= (cdr (assoc 0 d)) "LINE")
+                (progn
+                  (setq p1 (cdr (assoc 10 d)))
+                  (setq p2 (cdr (assoc 11 d)))
+                  (if (and (= side "LEFT") (= (car p1) x1) (= (car p2) x1))
+                    (command "._CHPROP" e "" "COLOR" "2" "")
+                  )
+                  (if (and (= side "RIGHT") (= (car p1) x2) (= (car p2) x2))
+                    (command "._CHPROP" e "" "COLOR" "2" "")
+                  )
+                )
+              )
+              (setq n (1+ n))
+            )
+          )
+        )
+      )
+    )
+  )
+
+  (if (member mesh_key '(2 5 6 8 9))
+    (if barCenter
+      (progn
+        (ColorBarLines barLeft "LEFT")
+        (ColorBarLines barCenter "RIGHT")
+      )
+      (progn
+        (ColorBarLines barLeft "LEFT")
+        (ColorBarLines barRight "RIGHT")
+      )
+    )
+  )
+
+  (if (member mesh_key '(4 7))
+    (progn
+      (setq cx (/ overall_width 2.0))
+      (setq barCenter nil barLeft nil)
+      (setq i 0)
+      (while (< i (length all_bars))
+        (setq b (nth i all_bars))
+        (if (and (>= cx (car b)) (<= cx (cadr b)))
+          (progn
+            (setq barCenter b)
+            (if (> i 0) (setq barLeft (nth (1- i) all_bars)))
+            (setq i (length all_bars))
+          )
+          (setq i (1+ i))
+        )
+      )
+      (if (not barCenter)
+        (progn
+          (setq j 0)
+          (while (< (1+ j) (length all_bars))
+            (setq L (cadr (nth j all_bars)))
+            (setq R (car  (nth (1+ j) all_bars)))
+            (if (and (>= cx L) (<= cx R))
+              (progn
+                (setq barLeft (nth j all_bars))
+                (setq j (length all_bars))
+              )
+              (setq j (1+ j))
+            )
+          )
+        )
+      )
+      (defun explodeBar47 (bc)
+        (if bc
+          (progn
+            (setq x1 (car bc))
+            (setq x2 (cadr bc))
+            (setq ssBar
+              (ssget "_W"
+                     (list x1 (- y_base 500))
+                     (list x2 (+ y_base mesh_height 500))
+              )
+            )
+            (if ssBar (command "._EXPLODE" ssBar ""))
+            (setq ssExp
+              (ssget "_C"
+                     (list x1 (- y_base 500))
+                     (list x2 (+ y_base mesh_height 500))
+              )
+            )
+            (if ssExp
+              (progn
+                (setq n 0 total (sslength ssExp))
+                (setq yTopBar (+ y_base mesh_height))
+                (while (< n total)
+                  (setq e (ssname ssExp n))
+                  (setq d (entget e))
+                  (if (= (cdr (assoc 0 d)) "LINE")
+                    (progn
+                      (setq p1 (cdr (assoc 10 d)))
+                      (setq p2 (cdr (assoc 11 d)))
+                      (if (and (= (cadr p1) yTopBar) (= (cadr p2) yTopBar))
+                        (command "._CHPROP" e "" "COLOR" "7" "")
+                      )
+                    )
+                  )
+                  (setq n (1+ n))
+                )
+              )
+            )
+          )
+        )
+      )
+      (if barCenter
+        (explodeBar47 barCenter)
+        (explodeBar47 barLeft)
+      )
+      (setq ssExp
+        (ssget "_C"
+               (list x1 (- y_base 500))
+               (list x2 (+ y_base mesh_height 500))
+        )
+      )
+      (if ssExp
+        (progn
+          (setq highestY -1e9 topLine nil)
+          (setq n 0 total (sslength ssExp))
+          (while (< n total)
+            (setq e (ssname ssExp n))
+            (setq d (entget e))
+            (if (= (cdr (assoc 0 d)) "LINE")
+              (progn
+                (setq p1 (cdr (assoc 10 d)))
+                (setq p2 (cdr (assoc 11 d)))
+                (if (= (cadr p1) (cadr p2))
+                  (if (> (cadr p1) highestY)
+                    (progn (setq highestY (cadr p1)) (setq topLine e))
+                  )
+                )
+              )
+            )
+            (setq n (1+ n))
+          )
+          (if topLine (command "._CHPROP" topLine "" "COLOR" "7" ""))
+        )
+      )
+    )
+  )
+
+  ;; ----------------------------------------------------------
+  (defun _draw_top_view_custom_modified (rect_length / top_y x_start x_end bar offset_y first_end_x last_start_x mid_x fill_step)
+    (setq MGRT_rect_length rect_length)
+    (setq offset_y mesh_thickness)
+    (setq top_y (+ y_base mesh_height 500.0 mesh_thickness))
+    (setq MGRT_top_y top_y)
+
+    ;; 1st rectangle
+    (setq x_start 0.0)
+    (setq x_end   mesh_thickness)
+    (command "._PLINE"
+             (list x_start top_y)
+             (list x_end   top_y)
+             (list x_end   (+ top_y rect_length))
+             (list x_start (+ top_y rect_length))
+             "C")
+    (setq first_end_x x_end)
+
+    (setq topViewNotePath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Top view note.dwg")
+    (if (findfile topViewNotePath)
+      (progn
+        (setq notePt (list x_start top_y 0.0))
+        (command "._INSERT" topViewNotePath notePt 1.0 1.0 0.0)
+        (setq noteEnt (entlast))
+        (command "._MOVE" noteEnt "" notePt (list (- (car notePt) 110.0) (cadr notePt) 0.0))
+        (command "._EXPLODE" noteEnt)
+      )
+    )
+
+    ;; Last rectangle
+    (setq x_start (- overall_width mesh_thickness))
+    (setq x_end   overall_width)
+    (command "._PLINE"
+             (list x_start top_y)
+             (list x_end   top_y)
+             (list x_end   (+ top_y rect_length))
+             (list x_start (+ top_y rect_length))
+             "C")
+    (setq last_start_x x_start)
+
+    (setq rightTopPt    (list x_end top_y))
+    (setq rightBottomPt (list x_end (+ top_y rect_length)))
+    (setq dimLoc (list (+ x_end 130.0) (/ (+ (cadr rightTopPt) (cadr rightBottomPt)) 2.0)))
+    (command "._DIMLINEAR" rightTopPt rightBottomPt dimLoc "")
+
+    (setq topY top_y)
+    (setq ptLeft  (list 0.0 topY))
+    (setq ptRight (list overall_width topY))
+    (setq dimLoc (list (/ (+ 0.0 overall_width) 2.0) (- topY 68.0)))
+    (command "._DIMLINEAR" ptLeft ptRight dimLoc "")
+
+    (setq topYline (+ top_y rect_length))
+    (setq pL (list first_end_x  topYline))
+    (setq pR (list last_start_x topYline))
+
+    (setq botYline top_y)
+    (setq pLbot (list first_end_x  botYline))
+    (setq pRbot (list last_start_x botYline))
+    (command "._LINE" pLbot pRbot "")
+    (command "._LINE" pL pR "")
+
+    (setq gapY (- (+ top_y rect_length) mesh_thickness))
+    (setq prev_right (cadr (car all_bars)))
+    (foreach bc (cdr all_bars)
+      (setq gap_start prev_right)
+      (setq gap_end   (car bc))
+      (if (> (- gap_end gap_start) 1e-8)
+        (command "._LINE" (list gap_start gapY) (list gap_end   gapY) "")
+      )
+      (setq prev_right (cadr bc))
+    )
+
+    (setq gapYbot (+ top_y mesh_thickness))
+    (setq prev_right (cadr (car all_bars)))
+    (foreach bc (cdr all_bars)
+      (setq gap_start prev_right)
+      (setq gap_end   (car bc))
+      (if (> (- gap_end gap_start) 1e-8)
+        (command "._LINE" (list gap_start gapYbot) (list gap_end   gapYbot) "")
+      )
+      (setq prev_right (cadr bc))
+    )
+
+    (setq gLo (if (member mesh_key '(1 2 3 4)) 15.0 15.65))
+
+    (setq yTop topYline)
+    (setq yBot (- botYline mesh_thickness))
+    (setq H (- yTop yBot))
+
+    (setq k (fix (/ H s)))
+    (setq g nil)
+
+    (while (and (>= k 0) (null g))
+      (setq g (/ (- H (* k s)) 2.0))
+      (setq yEndBot (+ yBot g))
+      (setq yEndTop (- yTop g))
+      (setq BottomGap (- yEndBot gapYbot))
+      (setq TopGap    (- gapY    yEndTop))
+      (if (and (>= BottomGap gLo) (>= TopGap (+ gLo mesh_thickness)))
+        (setq g g)
+        (progn (setq g nil) (setq k (1- k)))
+      )
+    )
+
+    (if (null g)
+      (progn
+        (setq k 0)
+        (setq g (/ H 2.0))
+        (setq yEndBot (+ yBot g))
+        (setq yEndTop (- yTop g))
+        (setq BottomGap (- yEndBot gapYbot))
+        (setq TopGap    (- gapY    yEndTop))
+      )
+    )
+
+    (setq prev_right (cadr (car all_bars)))
+    (foreach bc (cdr all_bars)
+      (setq gap_start prev_right)
+      (setq gap_end   (car bc))
+      (if (and (> (- gap_end gap_start) 1e-8)
+               (< gap_start last_start_x)
+               (> gap_end   first_end_x))
+        (progn
+          (setq xs (max gap_start first_end_x))
+          (setq xe (min gap_end   last_start_x))
+          (if (< xs xe)
+            (progn
+              (command "._LINE" (list xs yEndBot) (list xe yEndBot) "")
+              (command "._LINE" (list xs (+ yEndBot mesh_thickness)) (list xe (+ yEndBot mesh_thickness)) "")
+
+              (setq i 1)
+              (while (< i k)
+                (setq yk (+ yEndBot (* i s)))
+                (command "._LINE" (list xs yk) (list xe yk) "")
+                (command "._LINE" (list xs (+ yk mesh_thickness)) (list xe (+ yk mesh_thickness)) "")
+                (setq i (1+ i))
+              )
+
+              (if (>= k 1)
+                (progn
+                  (command "._LINE" (list xs yEndTop) (list xe yEndTop) "")
+                  (command "._LINE" (list xs (+ yEndTop mesh_thickness)) (list xe (+ yEndTop mesh_thickness)) "")
+                )
+              )
+            )
+          )
+        )
+      )
+      (setq prev_right (cadr bc))
+    )
+
+    (if (and all_bars (> (length all_bars) 1))
+      (progn
+        (setq xL (car  (nth 0 all_bars)))
+        (setq xR (car  (nth 1 all_bars)))
+        (setq yT (+ top_y rect_length))
+        (setq dim_pt1 (list xL yT))
+        (setq dim_pt2 (list xR (- yT mesh_thickness)))
+        (command "._DIMLINEAR" dim_pt2 dim_pt1 (list (/ (+ xL xR) 2.0) (+ yT 45.0)) "")
+      )
+    )
+
+    (setq lastDim (entlast))
+    (setq mirrorX (/ overall_width 2.0))
+    (setq mirPt1 (list mirrorX (- yT 100.0)))
+    (setq mirPt2 (list mirrorX (+ yT 100.0)))
+    (command "._MIRROR" lastDim "" mirPt1 mirPt2 "N")
+
+    (if (and all_bars (> (length all_bars) 2))
+      (progn
+        (setq midGapIdx (fix (/ (1- (length all_bars)) 2)))
+        (setq leftBar  (nth midGapIdx all_bars))
+        (setq rightBar (nth (1+ midGapIdx) all_bars))
+        (setq xL (cadr leftBar))
+        (setq xR (cadr rightBar))
+        (setq yT (+ top_y rect_length))
+        (setq dim_pt1 (list xL yT))
+        (setq dim_pt2 (list xR yT))
+        (command "._DIMLINEAR" dim_pt1 dim_pt2 (list (/ (+ xL xR) 2.0) (+ yT 100.0)) "")
+        (setq lastDim (entlast))
+        (command "._MOVE" lastDim "" '(0 0) (list 0.0 (- mesh_thickness)))
+      )
+    )
+
+    (setq dim_pt1 (list (- first_end_x mesh_thickness) (- gapYbot mesh_thickness)))
+    (setq dim_pt2 (list first_end_x yEndBot))
+    (command "._DIMLINEAR" dim_pt1 dim_pt2 (list (- first_end_x 20.0) (/ (+ (+ gapYbot mesh_thickness) yEndBot) 2.0)) "")
+
+    (setq lastDim (entlast))
+    (setq mirrorY (+ top_y (/ rect_length 2.0)))
+    (setq mirPt1 (list (- last_start_x 200.0) mirrorY))
+    (setq mirPt2 (list (+ last_start_x 200.0) mirrorY))
+    (command "._MIRROR" lastDim "" mirPt1 mirPt2 "Y")
+
+    (if (and (numberp k) (> k 1))
+      (progn
+        (setq midV 0)
+        (setq yH1 (+ yEndBot (* midV s)))
+        (setq yH2 (+ yH1 s))
+        (setq xMid (/ overall_width 2.0))
+        (setq dim_pt1 (list xMid yH1))
+        (setq dim_pt2 (list xMid yH2))
+        (setq dimLoc (list (+ xMid 41.0) (/ (+ yH1 yH2) 2.0)))
+        (command "._DIMLINEAR" dim_pt2 dim_pt1 dimLoc "")
+        (setq lastDim (entlast))
+        (command "._MOVE" lastDim "" '(0 0) (list (- (/ overall_width 2.0) mesh_thickness) 0.0))
+      )
+    )
+
+    (setq rect_length (- rect_length (* 2.0 mesh_thickness)))
+    (setq totalBars (length bar_coords))
+    (setq midIndex (fix (/ totalBars 2)))
+    (setq leftOfMid (1- midIndex))
+    (setq idx 0)
+
+    (foreach bar bar_coords
+      (setq x_start (car bar))
+      (setq x_end   (cadr bar))
+      (setq y1 (+ top_y offset_y))
+      (setq y2 (+ top_y offset_y rect_length))
+
+      (cond
+        ((member mesh_key '(1 3))
+          (command "._PLINE" (list x_start y1) (list x_end y1) (list x_end y2) (list x_start y2) "C")
+        )
+        (t
+          (if (or (= idx midIndex) (= idx leftOfMid))
+            (progn
+              (command "._LINE" (list x_start y1) (list x_end y1) "")
+              (command "._LINE" (list x_start y2) (list x_end y2) "")
+              (setq vertRise (+ (* 3 s) (- yEndBot gapYbot) mesh_thickness))
+              (command "._LINE" (list x_start y1) (list x_start (+ y1 vertRise)) "")
+              (command "._LINE" (list x_end y1) (list x_end (+ y1 vertRise)) "")
+              (setq secondLen (- (+ rect_length (* 2 mesh_thickness)) (* 2 vertRise) (* 2 s)))
+              (setq moveUp2 (+ vertRise s (- mesh_thickness)))
+              (if (> secondLen 0)
+                (progn
+                  (command "._LINE" (list x_start y1) (list x_start (+ y1 secondLen)) "")
+                  (setq vLeft (entlast))
+                  (command "._LINE" (list x_end y1) (list x_end (+ y1 secondLen)) "")
+                  (setq vRight (entlast))
+                  (command "._MOVE" vLeft vRight "" (list 0 0) (list 0 moveUp2))
+                )
+              )
+              (command "._LINE" (list x_start y2) (list x_start (- y2 vertRise)) "")
+              (command "._LINE" (list x_end y2) (list x_end (- y2 vertRise)) "")
+            )
+            (command "._PLINE" (list x_start y1) (list x_end y1) (list x_end y2) (list x_start y2) "C")
+          )
+        )
+      )
+      (setq idx (1+ idx))
+    )
+  )
+
+  ;; ========================================================
+  ;; TOP VIEW GENERATION LOOP (Draws, aligns horizontally to stack vertically later)
+  ;; ========================================================
+  (setq current_x_offset 0.0)
+  (setq logo_inserted nil)
+
+  (foreach current_rect_length lengths_list
+    (setq start_ent_loop (entlast))
+
+    ;; Draw Grating Outline
+    (_draw_top_view_custom_modified current_rect_length)
+
+    ;; DYNAMIC BLOCK INSERT + MOVE + MIRROR
+    (if (member mesh_key '(1 2 3 4 5 6 7 8 9))
+      (progn
+        ;; 1) Determine the specific DWG based on mesh_key
+        (setq lockHoleFile (cond
+          ((= mesh_key 1) "Lock hole 1.dwg")
+          ((= mesh_key 2) "Lock hole 2.dwg")
+          ((= mesh_key 3) "Lock hole 3.dwg")
+          ((= mesh_key 4) "Lock hole 4.dwg")
+          ((member mesh_key '(5 8)) "Lock hole 5.dwg")
+          ((member mesh_key '(6 9)) "Lock hole 6.dwg")
+          ((= mesh_key 7) "Lock hole 7.dwg")
+          (T "Lock hole 1.dwg")
+        ))
+        
+        (setq lockHolePath (strcat "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\" lockHoleFile))
+        (setq lockHoleName "LockHoleBlock")
+
+        (if (and (boundp 'MGRT_redTop) MGRT_redTop)
+          (progn
+            (setq lockInsertPt (list (car MGRT_redTop) (cadr MGRT_redTop) 0.0))
+
+            (if (findfile lockHolePath)
+              (progn
+                ;; Insert block
+                (command "-INSERT" (strcat lockHoleName "=" lockHolePath) lockInsertPt 1.0 1.0 0.0)
+                (setq lockHoleBlockEnt (entlast))
+
+                ;; Determine moveUp offset based on mesh_key
+                (setq dimGap (- yEndBot gapYbot))
+                (setq isOddBars (= (rem (length bar_coords) 2) 1))
+                
+                (setq baseUp (if (member mesh_key '(3 7)) 501 500))
+                (setq sMult (if (= mesh_key 3) 4 3))
+                
+                (setq moveUp
+                  (+ baseUp
+                     (* sMult s)
+                     dimGap
+                     mesh_thickness
+                     mesh_thickness
+                     (if isOddBars 14.0 0.0)
+                  )
+                )
+
+                (command "._MOVE" lockHoleBlockEnt "" lockInsertPt 
+                         (list (car lockInsertPt) (+ (cadr lockInsertPt) moveUp) 0.0))
+
+                ;; CUSTOM MODIFICATION: Move lock hole right by 1mm ONLY for mesh 4
+                (if (= mesh_key 4)
+                  (command "._MOVE" lockHoleBlockEnt "" '(0 0) (list 0.0 1.0))
+                )
+
+                ;; ------------------------------------------------------------
+                ;; Insert "top view locking note.dwg"
+                ;; ------------------------------------------------------------
+                (setq notePath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\top view locking note.dwg")
+                (setq noteName "TopViewLockingNote")
+
+                (if (findfile notePath)
+                  (progn
+                    (setq obj (vlax-ename->vla-object lockHoleBlockEnt))
+                    (vla-GetBoundingBox obj 'minPt 'maxPt)
+                    (setq minPt (vlax-safearray->list minPt))
+                    (setq maxPt (vlax-safearray->list maxPt))
+                    (setq lockEndPt (list (car maxPt) (/ (+ (cadr minPt) (cadr maxPt)) 2.0) 0.0))
+
+                    (setq entBeforeNote (entlast))
+                    (command "-INSERT" (strcat noteName "=" notePath) lockEndPt 1.0 1.0 0.0)
+                    (setq noteBlockEnt (entlast))
+
+                    (if noteBlockEnt
+                      (progn
+                        (command "._EXPLODE" noteBlockEnt)
+                        (setq ssTxt (ssadd))
+                        (setq currEnt (entnext entBeforeNote))
+                        (while currEnt
+                          (if (member (cdr (assoc 0 (entget currEnt))) '("TEXT" "MTEXT"))
+                            (ssadd currEnt ssTxt)
+                          )
+                          (setq currEnt (entnext currEnt))
+                        )
+                        (if (> (sslength ssTxt) 0)
+                          (progn
+                            (command "._MOVE" ssTxt "" '(0 0) 
+                                     (list (+ (/ overall_width 2.0) (if isOddBars 14.0 0.0)) 0.0 0.0))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+
+                ;; --------------------------
+                ;; MIRROR BLOCK (Using 1st rectangle midpoint)
+                ;; --------------------------
+                (if (and MGRT_top_y MGRT_rect_length)
+                  (progn
+                    (setq midX_rect1 (/ mesh_thickness 2.0))
+                    (setq midY_rect1 (+ MGRT_top_y (/ MGRT_rect_length 2.0)))
+                    (setq ssLH (ssadd))
+                    (ssadd lockHoleBlockEnt ssLH)
+                    
+                    (command "._MIRROR" ssLH "" "_non" (list midX_rect1 midY_rect1) "_non" (list (+ midX_rect1 100.0) midY_rect1) "N")
+                    (setq lockHoleBlockMirEnt (entlast))
+
+                    ;; ------------------------------------------------------------
+                    ;; INSERT + EXPLODE + COPY SECTION ARROWS
+                    ;; ------------------------------------------------------------
+                    (setq sectionArrowPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\section arrows.dwg")
+                    (if (findfile sectionArrowPath)
+                      (progn
+                        (setq arrowPt (_blk-center lockHoleBlockMirEnt))
+                        (command "._INSERT" sectionArrowPath arrowPt 1.0 1.0 0.0)
+                        (setq arrowEnt (entlast))
+                        (command "._MOVE" arrowEnt "" arrowPt 
+                                 (list (+ (car arrowPt) (/ overall_width 2.0) 155.0) (cadr arrowPt) 0.0))
+                        
+                        (setq beforeExplode (entlast))
+                        (command "._EXPLODE" arrowEnt)
+                        
+                        (setq ssArrows (ssadd))
+                        (setq ent (entnext beforeExplode))
+                        (while ent
+                          (ssadd ent ssArrows)
+                          (setq ent (entnext ent))
+                        )
+                        (if (> (sslength ssArrows) 0)
+                          (command "._COPY" ssArrows "" '(0 0) (list (- (+ overall_width 200.0)) 0.0 0.0))
+                        )
+                      )
+                    )
+
+                    ;; ------------------------------------------------------------
+                    ;; INSERT + EXPLODE RIGHT NOTE BLOCK
+                    ;; ------------------------------------------------------------
+                    (setq rightNotePath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\top view locking note - right.dwg")
+                    (if (findfile rightNotePath)
+                      (progn
+                        (setq obj (vlax-ename->vla-object lockHoleBlockMirEnt))
+                        (vla-getboundingbox obj 'mn 'mx)
+                        (setq mn (vlax-safearray->list mn))
+                        (setq mx (vlax-safearray->list mx))
+                        (setq noteInsPt (list (car mx) (/ (+ (cadr mn) (cadr mx)) 2.0) 0.0))
+
+                        (setq entBeforeRightNote (entlast))
+                        (command "._INSERT" rightNotePath noteInsPt 1.0 1.0 0.0)
+                        (setq rightNoteEnt (entlast))
+
+                        (if rightNoteEnt
+                          (progn
+                            (command "._EXPLODE" rightNoteEnt)
+                            (setq ssTxtR (ssadd))
+                            (setq currEntR (entnext entBeforeRightNote))
+                            (while currEntR
+                              (if (member (cdr (assoc 0 (entget currEntR))) '("TEXT" "MTEXT"))
+                                (ssadd currEntR ssTxtR)
+                              )
+                              (setq currEntR (entnext currEntR))
+                            )
+                            (if (> (sslength ssTxtR) 0)
+                              (command "._MOVE" ssTxtR "" '(0 0) (list (+ (/ overall_width 2.0) 14.0) 0.0 0.0))
+                            )
+                          )
+                        )
+                      )
+                    )
+
+                    ;; ========================================================
+                    ;; Dimensions
+                    ;; ========================================================
+                    (setq blkCenter1 (_blk-center lockHoleBlockEnt))
+                    (setq blkCenter2 (_blk-center lockHoleBlockMirEnt))
+                    (setq midX (/ (+ (car blkCenter1) (car blkCenter2)) 2.0))
+                    (setq dimX (+ midX 90.0 (/ overall_width 2.0)))
+
+                    (command "._DIMLINEAR" blkCenter1 blkCenter2 
+                             (list dimX (/ (+ (cadr blkCenter1) (cadr blkCenter2)) 2.0) 0.0) "")
+                    
+                    (setq dimLength (abs (- (cadr blkCenter1) (cadr blkCenter2))))
+                    (setq halfDimLength (/ dimLength 2.0))
+                    
+                    (if (and ptLeft ptRight)
+                      (progn
+                        (command "._DIMLINEAR" blkCenter1 ptLeft 
+                                 (list (/ (+ (car ptLeft) (car blkCenter1)) 2.0) (- (cadr ptLeft) 25.0)) "")
+                        (command "._DIMLINEAR" blkCenter1 ptRight 
+                                 (list (/ (+ (car blkCenter1) (car ptRight)) 2.0) (- (cadr ptRight) 25.0)) "")
+                      )
+                    )
+
+                    (vla-getboundingbox (vlax-ename->vla-object lockHoleBlockEnt) 'bbMin 'bbMax)
+                    (setq bbMin (vlax-safearray->list bbMin))
+                    (setq bbMax (vlax-safearray->list bbMax))
+                    (setq LH_center (list (/ (+ (car bbMin) (car bbMax)) 2.0) (/ (+ (cadr bbMin) (cadr bbMax)) 2.0)))
+                    (setq dimLoc (list (+ (car pRbot) 92.0) (/ (+ (cadr LH_center) botYline) 2.0)))
+                    
+                    (command "._DIMLINEAR" LH_center pRbot dimLoc "")
+                    
+                    (setq lastDim (entlast))
+                    (command "._MIRROR" lastDim "" "_non" (list midX_rect1 midY_rect1) "_non" (list (+ midX_rect1 10.0) midY_rect1) "N")
+
+                    ;; ------------------------------------------------------------
+                    ;; INSERT + EXPLODE BEND NOTE AND MIRROR ARROW
+                    ;; ------------------------------------------------------------
+                    (if (member mesh_key '(2 4 5 6 7))
+                      (progn
+                        (setq bendNotePath 
+                          (cond 
+                            ((= mesh_key 2) "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Top view bend note.dwg")
+                            ((= mesh_key 4) "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Top view bend note 4.dwg")
+                            ((= mesh_key 5) "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Top view bend note for 5.dwg")
+                            ((= mesh_key 6) "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Top view bend note for 6.dwg")
+                            ((= mesh_key 7) "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Top view bend note 7.dwg")
+                          )
+                        )
+                        (setq bendNoteName "TopViewBendNote")
+
+                        (if (findfile bendNotePath)
+                          (progn
+                            (setq obj1 (vlax-ename->vla-object lockHoleBlockEnt))
+                            (vla-getboundingbox obj1 'mn1 'mx1)
+                            (setq mn1 (vlax-safearray->list mn1))
+                            (setq mx1 (vlax-safearray->list mx1))
+                            (setq lockTopCenterPt1 (list (/ (+ (car mn1) (car mx1)) 2.0) (cadr mx1) 0.0))
+
+                            (setq entBeforeBend (entlast))
+                            (command "-INSERT" (strcat bendNoteName "=" bendNotePath) lockTopCenterPt1 1.0 1.0 0.0)
+                            (setq bendBlockEnt (entlast))
+
+                            (if bendBlockEnt
+                              (progn
+                                (command "._EXPLODE" bendBlockEnt)
+                                
+                                (setq ssTxtBend (ssadd))
+                                (setq ssArrowBend (ssadd))
+                                (setq currEntB (entnext entBeforeBend))
+                                
+                                (while currEntB
+                                  (setq eType (cdr (assoc 0 (entget currEntB))))
+                                  (if (member eType '("TEXT" "MTEXT"))
+                                    (ssadd currEntB ssTxtBend)
+                                    (ssadd currEntB ssArrowBend)
+                                  )
+                                  (setq currEntB (entnext currEntB))
+                                )
+                                
+                                ;; 1. Move TEXT
+                                (if (> (sslength ssTxtBend) 0)
+                                  (progn
+                                    (setq moveLeftX (+ (- (/ overall_width 2.0)) 30.0))
+                                    (setq moveUpY (- halfDimLength 170.0))
+                                    (command "._MOVE" ssTxtBend "" "_non" '(0 0 0) "_non" (list moveLeftX moveUpY 0.0))
+                                  )
+                                )
+
+                                ;; 2. Mirror ARROW/LINES
+                                (if (> (sslength ssArrowBend) 0)
+                                  (progn
+                                    (setq entBeforeMirrorArrow (entlast))
+                                    (command "._MIRROR" ssArrowBend "" "_non" (list midX_rect1 midY_rect1) "_non" (list (+ midX_rect1 100.0) midY_rect1) "N")
+                                    
+                                    (setq ssMirroredArrow (ssadd))
+                                    (setq currMirEnt (entnext entBeforeMirrorArrow))
+                                    (while currMirEnt
+                                      (if (entget currMirEnt) (ssadd currMirEnt ssMirroredArrow))
+                                      (setq currMirEnt (entnext currMirEnt))
+                                    )
+
+                                    ;; IF MESH 4, 5, 6, 7 OR 2: Move text down by specific amounts immediately after mirroring
+                                    (if (> (sslength ssTxtBend) 0)
+                                      (cond
+                                        ((member mesh_key '(4 5 6 7))
+                                          (command "._MOVE" ssTxtBend "" "_non" '(0 0 0) "_non" (list 0.0 -30.164517 0.0))
+                                        )
+                                        ((= mesh_key 2)
+                                          (command "._MOVE" ssTxtBend "" "_non" '(0 0 0) "_non" (list 0.0 -23.864517 0.0))
+                                        )
+                                      )
+                                    )
+
+                                    ;; mesh_key 4 and 7: move text up after mirroring
+                                    (if (and (member mesh_key '(4 7)) (> (sslength ssTxtBend) 0))
+                                      (cond
+                                        ((= mesh_key 4)
+                                          (command "._MOVE" ssTxtBend "" "_non" '(0 0 0) "_non" (list 0.0 7.3 0.0))
+                                        )
+                                        ((= mesh_key 7)
+                                          (command "._MOVE" ssTxtBend "" "_non" '(0 0 0) "_non" (list 0.0 7.0 0.0))
+                                        )
+                                      )
+                                    )
+
+                                    ;; 3. Connect, Dimension, Move Text
+                                    (setq maxX_left -1e9 lineY nil i 0)
+                                    (while (< i (sslength ssArrowBend))
+                                      (setq entA (ssname ssArrowBend i))
+                                      (setq edA (entget entA))
+                                      (if (= (cdr (assoc 0 edA)) "LINE")
+                                        (progn
+                                          (setq p1A (cdr (assoc 10 edA)))
+                                          (setq p2A (cdr (assoc 11 edA)))
+                                          (if (> (car p1A) maxX_left) (setq maxX_left (car p1A)))
+                                          (if (> (car p2A) maxX_left) (setq maxX_left (car p2A)))
+                                          (if (< (abs (- (cadr p1A) (cadr p2A))) 0.1) (setq lineY (cadr p1A)))
+                                        )
+                                      )
+                                      (setq i (1+ i))
+                                    )
+
+                                    (setq minX_right 1e9 i 0)
+                                    (while (< i (sslength ssMirroredArrow))
+                                      (setq entM (ssname ssMirroredArrow i))
+                                      (setq edM (entget entM))
+                                      (if (= (cdr (assoc 0 edM)) "LINE")
+                                        (progn
+                                          (setq p1M (cdr (assoc 10 edM)))
+                                          (setq p2M (cdr (assoc 11 edM)))
+                                          (if (< (car p1M) minX_right) (setq minX_right (car p1M)))
+                                          (if (< (car p2M) minX_right) (setq minX_right (car p2M)))
+                                        )
+                                      )
+                                      (setq i (1+ i))
+                                    )
+
+                                    (if (and lineY (/= maxX_left -1e9) (/= minX_right 1e9) (< maxX_left minX_right))
+                                      (progn
+                                        (command "._LINE" "_non" (list maxX_left lineY 0.0) "_non" (list minX_right lineY 0.0) "")
+                                        (command "._CHPROP" (entlast) "" "COLOR" "2" "")
+                                        (setq gapDist (abs (- minX_right maxX_left)))
+                                        (setq gapDimPt (list (/ (+ maxX_left minX_right) 2.0) (+ lineY 25.0) 0.0))
+                                        (command "._DIMLINEAR" "_non" (list maxX_left lineY 0.0) "_non" (list minX_right lineY 0.0) "_non" gapDimPt "")
+                                        
+                                        ;; If NOT mesh 4, 5, 6, 7 or 2, move text down by gap length
+                                        (if (and (not (member mesh_key '(2 4 5 6 7))) (> (sslength ssTxtBend) 0))
+                                          (command "._MOVE" ssTxtBend "" "_non" '(0 0 0) "_non" (list 0.0 (- gapDist) 0.0))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+
+    ;; Insert Logo block ONLY ONCE
+    (if (and (member mesh_key '(1 2 3 4)) (not logo_inserted))
+      (progn
+        (setq logoBlockPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Logo for mesh grate.dwg")
+        (setq logoBlockName "LogoBlock")
+        (setq logoInsertPt (list 0.0 mesh_height 0.0))
+
+        (if (findfile logoBlockPath)
+          (progn
+            (command "-INSERT" (strcat logoBlockName "=" logoBlockPath) logoInsertPt 1.0 1.0 0.0)
+            (setq logoBlockEnt (entlast))
+          )
+        )
+
+        (if (>= (length bar_coords) 2)
+          (progn
+            (setq secondBar (nth 1 bar_coords))
+            (setq barLeftX (car secondBar))
+            (setq barTopY  (+ y_base mesh_height))
+            (setq targetPt (list barLeftX barTopY 0.0))
+            (command "._MOVE" logoBlockEnt "" logoInsertPt targetPt)
+            (setq shiftLeft (/ gap_fixed 2.0))
+            (command "._MOVE" logoBlockEnt "" '(0 0 0) (list (- shiftLeft) 0.0 0.0))
+          )
+        )
+
+        (setq midX (/ overall_width 2.0))
+        (setq mirrorPt1 (list midX 0.0 0.0))
+        (setq mirrorPt2 (list midX 100.0 0.0))
+        (command "._MIRROR" logoBlockEnt "" mirrorPt1 mirrorPt2 "Y")
+
+        (setq topLogoPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\top view logo for mesh grate.dwg")
+        (setq topLogoName "TopViewLogo")
+        (setq logoInsertData (entget logoBlockEnt))
+        (setq logoInsertPoint (cdr (assoc 10 logoInsertData)))
+
+        (if (findfile topLogoPath)
+          (progn
+            (command "-INSERT" (strcat topLogoName "=" topLogoPath) logoInsertPoint 1.0 1.0 0.0)
+            (setq topLogoEnt (entlast))
+            (setq dimGap (- yEndBot gapYbot))
+
+            (if (not (numberp mesh_thickness)) (setq mesh_thickness 0))
+            (if (not (numberp dimGap)) (setq dimGap 0))
+            (if (not (numberp s)) (setq s 0))
+            (if (not (numberp MGRT_rect_length)) (setq MGRT_rect_length 0))
+
+            (setq moveUp
+                  (+ 500
+                     MGRT_rect_length
+                     (* -0.5 mesh_thickness)
+                     (* -1 dimGap)
+                     (/ (- s) 2.0)
+                  )
+            )
+            (command "._MOVE" topLogoEnt "" '(0 0 0) (list 0 moveUp 0))
+          )
+        )
+        (setq logo_inserted T)
+      )
+    )
+
+    ;; OFFSET THIS TOP VIEW TO ALLOW STACKING AFTER ROTATION
+    (if (> current_x_offset 0.0)
+      (progn
+        (setq ss_pass (ssadd))
+        (setq curr_e (if start_ent_loop (entnext start_ent_loop) (entnext)))
+        (while curr_e
+          (if (entget curr_e) (ssadd curr_e ss_pass))
+          (setq curr_e (entnext curr_e))
+        )
+        (if (> (sslength ss_pass) 0)
+          (command "._MOVE" ss_pass "" "_non" '(0 0 0) "_non" (list (- current_x_offset) 0.0 0.0))
+        )
+      )
+    )
+
+    ;; Increment offset ensuring 500mm gap horizontally (becomes vertical stack after 270deg rotation)
+    (setq current_x_offset (+ current_x_offset overall_width 500.0))
+
+  ) ;; END OF TOP VIEW LOOP
+
+  ;; ---------------------------------------------------------
+  ;; Post Processing
+  ;; ---------------------------------------------------------
+  (defun _yellow-to-verdeckt ()
+    (setq ss (ssget "_X" '((0 . "LINE") (62 . 2))))
+    (if ss
+      (progn
+        (setq i 0)
+        (while (< i (sslength ss))
+          (entmod (subst (cons 8 "VERDECKT") (assoc 8 (entget (ssname ss i))) (entget (ssname ss i))))
+          (entupd (ssname ss i))
+          (setq i (1+ i))
+        )
+      )
+    )
+  )
+  (_yellow-to-verdeckt)
+
+  (defun _red-to-mitte ()
+    (setq ss (ssget "_X" '((0 . "LINE") (62 . 1))))
+    (if ss
+      (progn
+        (setq i 0)
+        (while (< i (sslength ss))
+          (entmod (subst (cons 8 "MITTE") (assoc 8 (entget (ssname ss i))) (entget (ssname ss i))))
+          (entupd (ssname ss i))
+          (setq i (1+ i))
+        )
+      )
+    )
+  )
+  (_red-to-mitte)
+
+  (defun _rotated-dims-to-bemass-only (/ ss i ent ed)
+    (setq ss (ssget "_X" '((0 . "DIMENSION"))))
+    (if ss
+      (progn
+        (setq i 0)
+        (while (< i (sslength ss))
+          (setq ent (ssname ss i))
+          (setq ed (entget ent))
+          (if (= (cdr (assoc 70 ed)) 32)
+            (progn
+              (setq ed (subst (cons 8 "BEMASS") (assoc 8 ed) ed))
+              (entmod ed)
+              (entupd ent)
+            )
+          )
+          (setq i (1+ i))
+        )
+      )
+    )
+  )
+  (_rotated-dims-to-bemass-only)
+
+  (if (and verdectBlockEnt (entget verdectBlockEnt))
+    (entdel verdectBlockEnt)
+  )
+
+  (setq ssAll (ssget "_ALL"))
+  (setq ssR   (ssadd))
+
+  (if ssAll
+    (progn
+      (setq i 0)
+      (while (< i (sslength ssAll))
+        (setq e (ssname ssAll i))
+        (setq ed (entget e))
+        (vla-getboundingbox (vlax-ename->vla-object e) 'minPt 'maxPt)
+        (setq maxY (cadr (vlax-safearray->list maxPt)))
+        (if (>= maxY 400)
+          (ssadd e ssR)
+        )
+        (setq i (1+ i))
+      )
+      (if (> (sslength ssR) 0)
+        (command "._ROTATE" ssR "" (list 0 500) "270")
+      )
+    )
+  )
+
+  (if overall_width
+    (command "._MOVE" "_P" "" '(0 0 0) (list 0 overall_width 0))
+  )
+
+  (if (tblsearch "DIMSTYLE" "BEMASS$0")
+    (progn
+      (setq ssAllDim (ssget "_X" '((0 . "DIMENSION"))))
+      (if (and ssAllDim (> (sslength ssAllDim) 0))
+        (progn
+          (vl-catch-all-apply 'setvar (list "DIMTMOVE" 2))
+          (vl-catch-all-apply 'setvar (list "DIMTAD" 1))
+          (vl-catch-all-apply 'setvar (list "DIMTVP" 0.0))
+          (vl-catch-all-apply 'setvar (list "DIMTIH" 0))
+          (vl-catch-all-apply 'setvar (list "DIMTOH" 0))
+          (vl-catch-all-apply 'setvar (list "DIMTIX" 0))
+          (vl-catch-all-apply (function (lambda ()
+            (command "._-DIMSTYLE" "R" "BEMASS$0")
+            (command "._-DIMSTYLE" "A" ssAllDim "")
+          )))
+        )
+      )
+    )
+  )
+  
+  (setq sectionNotesPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\section notes.dwg")
+  (setq sectionNotesBlk  "SectionNotes")
+
+  (if (and (boundp 'MGRT_rectTopRight) MGRT_rectTopRight (findfile sectionNotesPath))
+    (progn
+      (command "-INSERT" (strcat sectionNotesBlk "=" sectionNotesPath) MGRT_rectTopRight 1.0 1.0 0.0)
+      (setq sectionEnt (entlast))
+
+      (if sectionEnt
+        (progn
+          (cond
+            ((= mesh_key 4)
+              (if (= (rem (length bar_coords) 2) 0)
+                ;; Even -> move right 6mm
+                (command "._MOVE" sectionEnt "" '(0 0) (list 6.0 -2.0))
+                ;; Odd -> move left 9mm
+                (command "._MOVE" sectionEnt "" '(0 0) (list -9.0 -2.0))
+              )
+            )
+            ((= mesh_key 7)
+              (if (= (rem (length bar_coords) 2) 0)
+                ;; Even -> move right 6mm
+                (command "._MOVE" sectionEnt "" '(0 0) (list 6.0 -2.0))
+                ;; Odd -> move left 6mm
+                (command "._MOVE" sectionEnt "" '(0 0) (list -6.0 -2.0))
+              )
+            )
+            (T
+              ;; Default for other meshes
+              (command "._MOVE" sectionEnt "" '(0 0) (list -7.0 -2.0))
+            )
+          )
+        )
+      )
+    )
+  )
+
+  (setq ss1 (ssget "C" (list 0.0 0.0) (list 2000.0 144.0)))
+  (if ss1
+    (command "._SCALE" ss1 "" (list 0.0 0.0) "2")
+  )
+
+  (if (= surfOpt "Zweifachgleitschutz")
+    (progn
+      (setq sectionBoxNotesPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\Section box notes 2.dwg")
+      (setq sectionBoxNotesBlk  "SectionBoxNotes2")
+    )
+    (progn
+      (setq sectionBoxNotesPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\section box notes.dwg")
+      (setq sectionBoxNotesBlk  "SectionBoxNotes")
+    )
+  )
+
+  (if (and (findfile sectionBoxNotesPath) overall_width)
+    (progn
+      (command "-INSERT" (strcat sectionBoxNotesBlk "=" sectionBoxNotesPath) '(0 0 0) 1.0 1.0 0.0)
+      (setq sectionBoxEnt (entlast))
+      (if sectionBoxEnt
+        (progn
+          (command "._MOVE" sectionBoxEnt "" '(0 0 0) (list (+ (* 2.0 overall_width) 100.0) -20.0 0.0))
+          (command "._EXPLODE" sectionBoxEnt)
+          
+          ;; Collect lines from exploded box
+          (setq ssBoxLines (ssadd))
+          (setq currEntBox (entnext sectionBoxEnt))
+          (while currEntBox
+            (if (= (cdr (assoc 0 (entget currEntBox))) "LINE")
+              (ssadd currEntBox ssBoxLines)
+            )
+            (setq currEntBox (entnext currEntBox))
+          )
+        )
+      )
+    )
+  )
+
+  (defun _replace-rostinfo-note ( / matLine surfLine mwLine tsLine newBreiteTxt fullNote ss i ent ed txt cnt)
+    (cond
+      ((= matOpt "Stainless") (setq matLine "Material: V2A/1.4301"))
+      ((= matOpt "Galvanized") (setq matLine "Material: St 37/HOTZINK"))
+    )
+
+    (cond
+      ((= surfOpt "Glatt") (setq surfLine "glatt / hladk\\U+00FD"))
+      ((= surfOpt "Einfachgleitschutz") (setq surfLine "Einfachgleitschutz (gekerbt)"))
+      ((= surfOpt "Zweifachgleitschutz") (setq surfLine "Zweifachgleitschutz / Oboustrann\\U+00FD protiskluz"))
+    )
+
+    (cond
+      ((member mesh_key '(1 2)) (setq mwLine "MW: 33x12.5"))
+      ((member mesh_key '(3 4)) (setq mwLine "MW: 33x13.5"))
+      ((member mesh_key '(5 6 7)) (setq mwLine "MW: 33.3x11.1"))
+      (T (setq mwLine "MW: 33x12.5"))
+    )
+
+    (setq tsLine (strcat "TS: " (rtos mesh_height 2 0) "/" (rtos mesh_thickness 2 0) "mm"))
+    (setq newBreiteTxt (strcat "Breite: " (rtos overall_width 2 0) " (TS)"))
+
+    (setq fullNote
+      (strcat
+        "Rostinfo (Gitterrost)\\P"
+        surfLine "\\P"
+        matLine "\\P"
+        tsLine "\\P"
+        mwLine "\\P"
+        newBreiteTxt "\\P"
+        "Rostarretierung: ja"
+      )
+    )
+
+    (setq cnt 0)
+    (setq ss (ssget "_X" '((0 . "TEXT,MTEXT"))))
+
+    (if ss
+      (progn
+        (setq i 0)
+        (while (< i (sslength ss))
+          (setq ent (ssname ss i))
+          (setq ed  (entget ent))
+          (setq txt (cdr (assoc 1 ed)))
+
+          (if (and txt
+                   (vl-string-search "BREITE:" (strcase txt))
+                   (vl-string-search "(TS)"    (strcase txt)))
+            (progn
+              (setq ed (subst (cons 1 fullNote) (assoc 1 ed) ed))
+              (entmod ed)
+              (entupd ent)
+              (setq cnt (1+ cnt))
+            )
+          )
+          (setq i (1+ i))
+        )
+      )
+    )
+  )
+  (_replace-rostinfo-note)
+
+  ;; ------------------------------------------------------------
+  ;; Extend right vertical line of section box if Zweifachgleitschutz
+  ;; ------------------------------------------------------------
+  (if (and surfOpt (= surfOpt "Zweifachgleitschutz") (boundp 'ssBoxLines) (> (sslength ssBoxLines) 0))
+    (progn
+      (setq maxX -1e9)
+      (setq idx 0)
+      (while (< idx (sslength ssBoxLines))
+        (setq e (ssname ssBoxLines idx))
+        (setq ed (entget e))
+        (setq p1 (cdr (assoc 10 ed)))
+        (setq p2 (cdr (assoc 11 ed)))
+        ;; if vertical line
+        (if (< (abs (- (car p1) (car p2))) 0.1)
+          (if (> (car p1) maxX) (setq maxX (car p1)))
+        )
+        (setq idx (1+ idx))
+      )
+      
+      (setq idx 0)
+      (while (< idx (sslength ssBoxLines))
+        (setq e (ssname ssBoxLines idx))
+        (setq ed (entget e))
+        (setq p1 (cdr (assoc 10 ed)))
+        (setq p2 (cdr (assoc 11 ed)))
+        ;; if vertical line and at maxX
+        (if (and (< (abs (- (car p1) (car p2))) 0.1)
+                 (< (abs (- (car p1) maxX)) 0.1))
+          (progn
+            (setq topY (max (cadr p1) (cadr p2)))
+            (setq x (car p1))
+            (setq new_p1 (list x topY (caddr p1)))
+            (setq new_p2 (list x (- topY 170.0) (caddr p2)))
+            (setq ed (subst (cons 10 new_p1) (assoc 10 ed) ed))
+            (setq ed (subst (cons 11 new_p2) (assoc 11 ed) ed))
+            (entmod ed)
+            (entupd e)
+          )
+        )
+        (setq idx (1+ idx))
+      )
+    )
+  )
+
+  (if (and (boundp 'logoBlockEnt) logoBlockEnt (member mesh_key '(1 2 3 4)))
+    (command "_.EXPLODE" logoBlockEnt)
+  )
+
+  (setq ssBlk (ssget "C" (list 0.0 0.0) (list 2000.0 144.0) '((0 . "INSERT") (2 . "SectionNotes"))))
+  (if ssBlk
+    (progn
+      (setq i 0)
+      (repeat (sslength ssBlk)
+        (setq ent (ssname ssBlk i))
+        (setq obj (vlax-ename->vla-object ent))
+        (vl-catch-all-apply 'vlax-invoke (list obj 'Explode))
+        (vl-catch-all-apply 'vla-delete (list obj))
+        (setq i (1+ i))
+      )
+    )
+  )
+
+  (setq dimScaleBlockPath "C:\\Users\\PRamesh\\Documents\\Inotec\\Mesh Grate blocks\\dim scale 0.5.dwg")
+  (setq dimScaleBlockName "DimScaleBlock")
+  (setq insertPt (list -100.0 0.0 0.0))
+
+  (if (findfile dimScaleBlockPath)
+    (progn
+      (command "-INSERT" (strcat dimScaleBlockName "=" dimScaleBlockPath) insertPt 1.0 1.0 0.0)
+      (setq blkEnt (entlast))
+
+      (if blkEnt
+        (progn
+          (command "_.EXPLODE" blkEnt)
+          (setq ssExp (ssget "P"))
+          (setq srcDim nil)
+          (if ssExp
+            (progn
+              (setq i 0)
+              (repeat (sslength ssExp)
+                (setq e (ssname ssExp i))
+                (if (= (cdr (assoc 0 (entget e))) "DIMENSION")
+                  (setq srcDim e)
+                )
+                (setq i (1+ i))
+              )
+            )
+          )
+          (setq ss1 (ssget "C" (list 0.0 0.0) (list 2000.0 144.0) '((0 . "DIMENSION"))))
+          (if (and srcDim ss1)
+            (command "_.MATCHPROP" srcDim ss1 "")
+          )
+          (if ssExp
+            (progn
+              (setq i 0)
+              (repeat (sslength ssExp)
+                (entdel (ssname ssExp i))
+                (setq i (1+ i))
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  (defun _replace-size-based-on-mesh ( / ss i ent edata txt newtxt oldStr repStr)
+    (setq oldStr "31.3x18x2")
+    (setq repStr nil)
+    (cond
+      ((member mesh_key '(1 2)) (setq repStr "31x18x2"))
+      ((member mesh_key '(3 4)) (setq repStr "30x18x2"))
+      ((= mesh_key 7)           (setq repStr "30.3x18x2"))
+      (T                        (setq repStr nil))
+    )
+    (if repStr
+      (progn
+        (setq ss (ssget "_X" '((0 . "TEXT,MTEXT"))))
+        (if ss
+          (progn
+            (setq i 0)
+            (while (< i (sslength ss))
+              (setq ent   (ssname ss i))
+              (setq edata (entget ent))
+              (setq txt   (cdr (assoc 1 edata)))
+              (setq newtxt txt)
+              (if (and txt (vl-string-search oldStr txt))
+                (setq newtxt (vl-string-subst repStr oldStr txt))
+              )
+              (if (/= txt newtxt)
+                (progn
+                  (setq edata (subst (cons 1 newtxt) (assoc 1 edata) edata))
+                  (entmod edata)
+                  (entupd ent)
+                )
+              )
+              (setq i (1+ i))
+            )
+          )
+        )
+      )
+    )
+  )
+  (_replace-size-based-on-mesh)
+
+  (defun _replace-75x12-based-on-mesh ( / ss i ent edata txt newtxt oldStr repStr)
+    (setq oldStr "7.5x12")
+    (setq repStr nil)
+    (if (member mesh_key '(2 4 6 7))
+      (setq repStr "10x14")
+      (setq repStr nil)
+    )
+    (if repStr
+      (progn
+        (setq ss (ssget "_X" '((0 . "TEXT,MTEXT"))))
+        (if ss
+          (progn
+            (setq i 0)
+            (while (< i (sslength ss))
+              (setq ent   (ssname ss i))
+              (setq edata (entget ent))
+              (setq txt   (cdr (assoc 1 edata)))
+              (setq newtxt txt)
+              (if (and txt (vl-string-search oldStr txt))
+                (setq newtxt (vl-string-subst repStr oldStr txt))
+              )
+              (if (/= txt newtxt)
+                (progn
+                  (setq edata (subst (cons 1 newtxt) (assoc 1 edata) edata))
+                  (entmod edata)
+                  (entupd ent)
+                )
+              )
+              (setq i (1+ i))
+            )
+          )
+        )
+      )
+    )
+  )
+  (_replace-75x12-based-on-mesh)
+
+  (vl-catch-all-apply 'setvar (list "LTSCALE" 14.0))
+  (vl-catch-all-apply 'setvar (list "OSMODE" origOSMODE))
+  (vl-catch-all-apply 'setvar (list "SNAPMODE" origSNAPMODE))
+  (vl-catch-all-apply 'setvar (list "ORTHOMODE" origORTHOMODE))
+  (command "._ZOOM" "E")
+  (command "._REGEN")
+  
+  (princ)
+)
